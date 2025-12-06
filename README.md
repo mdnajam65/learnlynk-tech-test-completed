@@ -165,3 +165,17 @@ Write **8–12 lines** describing how you would implement a Stripe Checkout flow
 3. Share the link.
 
 Good luck.
+
+---------------------------------------------
+## Stripe answer
+--------------------------------------------
+When creating a payment request I insert a payment_requests row with application_id, tenant_id, amount, currency, status='pending' and a unique client_reference_id before calling Stripe.
+Next, the backend (Edge Function or server) creates a Stripe Checkout Session using the service secret key, passing client_reference_id, line_items, metadata: { application_id, tenant_id }, and a success_url/cancel_url.
+I store the Checkout Session id and url on the payment_requests row so I can redirect the user and reconcile later.
+The frontend redirects the user to the Stripe-hosted url; Stripe handles payment collection securely.
+Stripe sends webhook events to a protected endpoint (signed by Stripe) — we verify the signature on receipt.
+On checkout.session.completed we look up client_reference_id or session.id, mark the payment_requests row status='succeeded', and store session details (id, amount_total, payment_intent) for audit.
+We also record a transaction row with payment_intent, status, paid_at, and any gateway fees.
+After confirming payment, we update the related applications row (e.g., set stage='paid' or add an entry to an application_timeline table) inside a single database transaction to keep consistency.
+If webhooks show failure/refund events, we update payment_requests and transactions and notify the user/admin via email or in-app alert.
+All secret operations (creating sessions, verifying webhooks, updating sensitive DB fields) run server-side using the Stripe secret key and service-role DB access — never from client code.

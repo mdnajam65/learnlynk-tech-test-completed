@@ -1,25 +1,69 @@
--- LearnLynk Tech Test - Task 2: RLS Policies on leads
+-- Safe setup for RLS: add missing team_id, helper tables, then create policies
+-- 1) ensure leads has team_id column (policy references team_id)
+alter table public.leads
+  add column if not exists team_id uuid;
 
+-- 2) helper tables needed by the SELECT policy
+create table if not exists public.teams (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null,
+  name text
+);
+
+create table if not exists public.user_teams (
+  user_id uuid not null,
+  team_id uuid not null,
+  primary key (user_id, team_id)
+);
+
+create table if not exists public.users (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null,
+  role text not null default 'counselor',
+  email text
+);
+
+-- 3) enable RLS on leads (idempotent)
 alter table public.leads enable row level security;
 
--- Example helper: assume JWT has tenant_id, user_id, role.
--- You can use: current_setting('request.jwt.claims', true)::jsonb
+-- 4) remove existing policies (if any) to allow clean recreate
+drop policy if exists leads_select_policy on public.leads;
+drop policy if exists leads_insert_policy on public.leads;
 
--- TODO: write a policy so:
--- - counselors see leads where they are owner_id OR in one of their teams
--- - admins can see all leads of their tenant
-
-
--- Example skeleton for SELECT (replace with your own logic):
-
-create policy "leads_select_policy"
+-- 5) create SELECT policy
+create policy leads_select_policy
 on public.leads
 for select
 using (
-  true
-  -- TODO: add real RLS logic here, refer to README instructions
+  (
+    tenant_id = (current_setting('request.jwt.claims', true)::jsonb ->> 'tenant_id')::uuid
+  )
+  AND
+  (
+    -- Admins: full tenant access
+    (current_setting('request.jwt.claims', true)::jsonb ->> 'role') = 'admin'
+    OR
+    -- Counselors: owner OR team member
+    (
+      (current_setting('request.jwt.claims', true)::jsonb ->> 'role') = 'counselor'
+      AND (
+        owner_id = (current_setting('request.jwt.claims', true)::jsonb ->> 'user_id')::uuid
+        OR
+        (team_id IS NOT NULL AND team_id IN (
+          SELECT ut.team_id
+          FROM public.user_teams ut
+          WHERE ut.user_id = (current_setting('request.jwt.claims', true)::jsonb ->> 'user_id')::uuid
+        ))
+      )
+    )
+  )
 );
 
--- TODO: add INSERT policy that:
--- - allows counselors/admins to insert leads for their tenant
--- - ensures tenant_id is correctly set/validated
+-- 6) create INSERT policy
+create policy leads_insert_policy
+on public.leads
+for insert
+with check (
+  tenant_id = (current_setting('request.jwt.claims', true)::jsonb ->> 'tenant_id')::uuid
+  AND (current_setting('request.jwt.claims', true)::jsonb ->> 'role') IN ('admin', 'counselor')
+);
